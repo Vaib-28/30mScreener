@@ -1,0 +1,81 @@
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import urllib.parse
+import urllib.request
+
+IST = timezone(timedelta(hours=5, minutes=30))
+BASE_URL = "https://fapi.binance.com"
+SYMBOLS = ["NEARUSDT", "ZECUSDT"]
+TIMEFRAME = "30m"
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+CHAT_ID = os.environ["CHAT_ID"]
+
+
+def fetch_json(path):
+    req = urllib.request.Request(BASE_URL + path, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def send_telegram_ping(text, silent=False):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = urllib.parse.urlencode({
+        "chat_id": CHAT_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_notification": str(silent).lower(),
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status
+
+
+def evaluate_pair(sym):
+    klines = fetch_json(f"/fapi/v1/klines?symbol={sym}&interval={TIMEFRAME}&limit=6")
+    closed_bar = klines[-2]
+    prev_1 = klines[-3]
+    prev_2 = klines[-4]
+
+    bar_ts = int(closed_bar[0])
+    o, h, l, c = float(closed_bar[1]), float(closed_bar[2]), float(closed_bar[3]), float(closed_bar[4])
+    p1_h, p1_l = float(prev_1[2]), float(prev_1[3])
+    p2_h, p2_l = float(prev_2[2]), float(prev_2[3])
+
+    bar_pct = (c - o) / o * 100.0
+    slot = datetime.fromtimestamp(bar_ts / 1000, tz=IST).strftime("%H:%M IST")
+
+    if c > o and c > p1_h and c > p2_h:
+        return {
+            "triggered": True,
+            "slot": slot,
+            "line": f"🟢 <b>LONG: {sym}</b> @ <b>{c}</b> ({bar_pct:+.2f}%) | High: {h} | Low: {l}",
+        }
+    if c < o and c < p1_l and c < p2_l:
+        return {
+            "triggered": True,
+            "slot": slot,
+            "line": f"🔴 <b>SHORT: {sym}</b> @ <b>{c}</b> ({bar_pct:+.2f}%) | Low: {l} | High: {h}",
+        }
+    return {
+        "triggered": False,
+        "slot": slot,
+        "line": f"• {sym}: No trigger (Close: {c}, {bar_pct:+.2f}%)",
+    }
+
+
+def main():
+    results = [evaluate_pair(sym) for sym in SYMBOLS]
+    slot = results[0]["slot"]
+    any_trigger = any(r["triggered"] for r in results)
+    body = "\n".join(r["line"] for r in results)
+
+    if any_trigger:
+        send_telegram_ping(f"🚨 <b>30M BREAKOUT ALERT ({slot})</b>\n{body}", silent=False)
+    else:
+        send_telegram_ping(f"⚪ <b>No trigger ({slot})</b>\n{body}", silent=True)
+
+
+if __name__ == "__main__":
+    main()
